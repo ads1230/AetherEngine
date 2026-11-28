@@ -9,7 +9,7 @@ import AetherLibavutil
 /// fields (a near-no-op on already-progressive input) and `decimate` drops
 /// the one duplicate per 5-frame cycle, retiming output to 23.976.
 ///
-/// Opt-in per load (`LoadOptions.inverseTelecine`) and additionally gated by
+/// Opt-in per load (`LoadOptions.progressiveInverseTelecine`) and additionally gated by
 /// the owning decoder on ~29.97fps nominal rate, because decimate always
 /// drops one frame per cycle: on genuinely unique 30fps content that would
 /// discard real frames.

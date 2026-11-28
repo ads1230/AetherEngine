@@ -85,7 +85,6 @@ extension AetherEngine: SharedNowPlayingClient {
         nowPlayingController = controller
         nowPlayingRoute = (kind, plan)
         controller.setTracks(nowPlayingTrackAvailability)
-        if kind == .softwareVideo { softwareNowPlayingActive = true }
 
         // @Published emits before the stored value changes, so a synchronous read in the sink would see the
         // previous state; the hop lets the controller read the settled values.
@@ -126,6 +125,9 @@ extension AetherEngine: SharedNowPlayingClient {
     private func activateNowPlayingController() {
         guard let controller = nowPlayingController, !controller.isActive else { return }
         controller.start(skipInterval: remoteSkipInterval)
+        // Only now are the engine's command targets registered. A host that replaces some of them
+        // when the flag turns true must find them there (#1051).
+        if nowPlayingRoute?.kind == .softwareVideo { softwareNowPlayingActive = true }
         refreshSoftwareNowPlaying()
         // The fresh card is on the center now, over whatever the previous item left there.
         dropRetainedNowPlayingCard(clear: false)
@@ -177,6 +179,7 @@ extension AetherEngine: SharedNowPlayingClient {
             activateNowPlayingController()
         } else {
             controller.stop(clearCard: true)
+            if softwareNowPlayingActive { softwareNowPlayingActive = false }
         }
     }
 
@@ -215,7 +218,8 @@ extension AetherEngine: SharedNowPlayingClient {
         #if os(iOS) || os(tvOS)
         // The system may have deactivated the session during the pause; AVPlayer resumed on an inactive
         // session plays nothing. Synchronous on purpose: play() must not race ahead of the activation.
-        if rendererAudioSessionActivationEnabled, state != .playing {
+        // AE#1110: an opted-in native host owns no AVKit view that would do it.
+        if rendererAudioSessionActivationEnabled || nativeAudioSessionActivationEnabled, state != .playing {
             do { try AVAudioSession.sharedInstance().setActive(true) }
             catch { EngineLog.emit("[NowPlaying] audio session reactivation failed: \(error)", category: .engine) }
         }
@@ -229,6 +233,11 @@ extension AetherEngine: SharedNowPlayingClient {
 
     func interceptRemoteCommand(_ command: NowPlayingRemoteCommand) -> Bool {
         nowPlayingCommandInterceptor?(command) ?? false
+    }
+
+    func seekFromRemoteCommand(to seconds: Double, departure: Double) async {
+        guard seconds.isFinite else { return }
+        await seek(to: seconds, origin: .remoteCommand, departure: departure)
     }
 
     func performTrackCommand(next: Bool) {
