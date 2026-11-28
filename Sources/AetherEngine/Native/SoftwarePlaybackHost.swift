@@ -5124,8 +5124,9 @@ final class SoftwarePlaybackHost {
                 + "rate=\(String(format: "%.2f", self.audioOutput?.rate ?? 0)) "
                 + "aLead=\(lead.isFinite ? String(format: "%.2f", lead) : "-") "
                 // AE#395: status/sufficient/error of the audio renderer, the one stage after the feed
-                // that nothing on this line described.
-                + "aRend=\(self.audioOutput?.diagRendererState ?? "-") "
+                // that nothing on this line described. Read off the main thread, one tick old: the
+                // direct read waits on the media server for seconds while a route starts.
+                + "aRend=\(self.audioOutput?.diagRendererStateOffMain ?? "-") "
                 + "vLead=\(videoLead.map { String(format: "%.2f", $0) } ?? "-") "
                 + "parkedPkts=\(d.parked) rebuf=\(d.rebuffering ? "y" : "n") "
                 + (d.sourceExhausted ? "eof=y " : "")

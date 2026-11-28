@@ -115,6 +115,41 @@ final class AudioOutput: @unchecked Sendable {
         return "\(status)/\(sufficient)/\(error)"
     }
 
+    /// `diagRendererState` for a main-thread caller. The renderer answers `sufficient` and `error` with
+    /// a synchronous call to the media server, and that call does not return while an output route is
+    /// starting: on an Apple TV playing to AirPlay speakers the diagnostic tick held the main thread for
+    /// 3.2 s and 4.4 s at tune time. So the read runs on a utility queue, and this returns what the
+    /// previous read saw (one diagnostic tick old) and starts the next one, or `busy` while a read is
+    /// still out. `-` until the first read lands.
+    var diagRendererStateOffMain: String {
+        diagStateOffMain { $0.diagRendererState }
+    }
+
+    /// Never waits on `lock`: `enqueue` holds that across `renderer.enqueue`.
+    func diagStateOffMain(read: @escaping @Sendable (AudioOutput) -> String) -> String {
+        diagStateLock.lock()
+        if diagStateReadOut {
+            diagStateLock.unlock()
+            return "busy"
+        }
+        diagStateReadOut = true
+        let last = diagStateLast
+        diagStateLock.unlock()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let state = read(self)
+            self.diagStateLock.lock()
+            self.diagStateLast = state
+            self.diagStateReadOut = false
+            self.diagStateLock.unlock()
+        }
+        return last
+    }
+
+    private let diagStateLock = NSLock()
+    private var diagStateLast = "-"  // guarded by diagStateLock
+    private var diagStateReadOut = false  // guarded by diagStateLock
+
     /// AE#549: how often this renderer has flushed itself, for the diagnostic line.
     var automaticFlushCount: Int {
         lock.lock()

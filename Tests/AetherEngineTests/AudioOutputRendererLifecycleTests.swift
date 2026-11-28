@@ -61,4 +61,30 @@ struct AudioOutputRendererLifecycleTests {
         #expect(output.synchronizer.renderers.contains { $0 === owned.sampleBufferRenderer })
         await output.detachVideoLayer(owned)?.value
     }
+
+    @Test("the diagnostic renderer read never holds its caller while a read is out")
+    func diagStateReadStaysOffTheCaller() async throws {
+        let output = AudioOutput()
+        let gate = DispatchSemaphore(value: 0)
+        #expect(output.diagStateOffMain { _ in gate.wait(); return "held" } == "-")
+        #expect(output.diagStateOffMain { _ in "skipped" } == "busy")
+        gate.signal()
+        var seen = "busy"
+        for _ in 0..<300 where seen == "busy" {
+            try await Task.sleep(for: .milliseconds(10))
+            seen = output.diagStateOffMain { _ in "next" }
+        }
+        #expect(seen == "held")
+    }
+
+    @Test("the off-main diagnostic read reports the renderer's own state")
+    func diagStateReadReportsTheRenderer() async throws {
+        let output = AudioOutput()
+        var seen = output.diagRendererStateOffMain
+        for _ in 0..<300 where seen == "-" || seen == "busy" {
+            try await Task.sleep(for: .milliseconds(10))
+            seen = output.diagRendererStateOffMain
+        }
+        #expect(seen == output.diagRendererState)
+    }
 }
