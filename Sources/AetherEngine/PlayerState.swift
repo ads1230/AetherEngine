@@ -1304,14 +1304,6 @@ public struct LoadOptions: Sendable, Equatable {
     /// libzvbi does not flag as a subtitle page. Only affects teletext streams (#107).
     public var teletextPage: Int? = nil
 
-    /// Fork: inverse telecine for PROGRESSIVE-flagged ~29.97fps film transfers on the
-    /// software-decode path (pulldown baked into progressive frames, which upstream's
-    /// `inverseTelecine` never sees because it only acts on interlaced sources): drop the
-    /// duplicate and retime to 23.976 (fieldmatch+decimate; requires them in the linked FFmpeg
-    /// build, silently unavailable otherwise). Off by default because decimate always drops one
-    /// frame per 5-frame cycle; the engine additionally gates on a ~29.97fps nominal rate.
-    public var progressiveInverseTelecine: Bool = false
-
     /// Deinterlacer for the software-decode path: `.auto` (default) tries the Metal/VideoToolbox
     /// hardware graph and falls back to software bwdif; `.software` forces the CPU path. See
     /// `DeinterlaceMode`.
@@ -1468,7 +1460,6 @@ public struct LoadOptions: Sendable, Equatable {
         progressiveSegmentDelivery: Bool = true,
         autoplay: Bool = true,
         teletextPage: Int? = nil,
-        progressiveInverseTelecine: Bool = false,
         audioDelaySeconds: Double = 0,
         audioShaping: AudioShaping = AudioShaping(),
         normalizationGainDB: Double? = nil,
@@ -1552,7 +1543,6 @@ public struct LoadOptions: Sendable, Equatable {
         self.progressiveSegmentDelivery = progressiveSegmentDelivery
         self.autoplay = autoplay
         self.teletextPage = teletextPage
-        self.progressiveInverseTelecine = progressiveInverseTelecine
         self.audioDelaySeconds = audioDelaySeconds
         self.audioShaping = audioShaping.clamped
         self.normalizationGainDB = normalizationGainDB.flatMap {

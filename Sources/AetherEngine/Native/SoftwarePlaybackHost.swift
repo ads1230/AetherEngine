@@ -324,10 +324,6 @@ final class SoftwarePlaybackHost {
         renderer.setVideoSampleTap(tap)
     }
 
-    /// Inverse telecine (fork, see InverseTelecineFilter). Host-set before `load`; applied to the
-    /// software decoder when it opens.
-    var inverseTelecineEnabled = false
-
     /// Fork: restores presentation order for streams whose frames decode out of display order
     /// (packed Xvid B-frames — see SoftwareVideoDecoder's manual unpacking).
     private final class DecodedFrameSequencer: @unchecked Sendable {
@@ -1738,7 +1734,6 @@ final class SoftwarePlaybackHost {
         }
         // Applied here (not init) so it also covers a decoder replaced above.
         (videoDecoder as? SoftwareVideoDecoder)?.deinterlaceConfig = deinterlaceConfig
-        (videoDecoder as? SoftwareVideoDecoder)?.inverseTelecineEnabled = inverseTelecineEnabled
 
         let baseOnFrame: DecodedFrameHandler = { [weak self] pixelBuffer, pts, hdr10PlusData in
             guard let self else { return }
@@ -1780,7 +1775,6 @@ final class SoftwarePlaybackHost {
                 makeFallback: {
                     let decoder = SoftwareVideoDecoder()
                     decoder.deinterlaceConfig = self.deinterlaceConfig
-                    decoder.inverseTelecineEnabled = self.inverseTelecineEnabled
                     return decoder
                 },
                 stream: vStream,

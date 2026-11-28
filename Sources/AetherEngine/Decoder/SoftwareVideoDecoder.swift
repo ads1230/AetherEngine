@@ -177,12 +177,6 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// Engaged lazily on first interlaced frame; every subsequent frame routes through it. Guarded by `lock`.
     private let deinterlacer = DeinterlaceFilter()
 
-    /// Inverse telecine (see InverseTelecineFilter). Host-set before `open`;
-    /// engages only on progressive ~29.97fps frames. Guarded by `lock`.
-    var inverseTelecineEnabled = false
-    private let ivtc = InverseTelecineFilter()
-    private var ivtcRateEligible = false
-
     /// AE#1112: the `[Deinterlace] timing` window. Guarded by `lock`, like the graph it times.
     private var deinterlaceTiming = DeinterlaceTimingWindow()
 
@@ -341,17 +335,6 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         }
 
         timeBase = stream.pointee.time_base
-
-        // Inverse telecine only makes sense at NTSC's ~29.97/30fps: decimate
-        // drops one frame per cycle unconditionally, so any other rate must
-        // never route through it even when the host asked.
-        let afr = stream.pointee.avg_frame_rate
-        if afr.den > 0, afr.num > 0 {
-            let fps = Double(afr.num) / Double(afr.den)
-            ivtcRateEligible = (29.2...30.2).contains(fps)
-        } else {
-            ivtcRateEligible = false
-        }
 
         // Container SAR fallback; see streamSAR. Frames usually carry their own (MPEG-2 seq header, from frame 1).
         //
@@ -742,27 +725,6 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                 if deinterlacer.sendEndOfStream() >= 0, let out = filtered { emitFilteredFramesLocked(out) }
                 deinterlacer.teardown()
             }
-            if inverseTelecineEnabled, ivtcRateEligible, !isInterlaced, !deinterlacer.isActive {
-                if ivtc.ensureGraph(frame: f, timeBase: timeBase), ivtc.push(f) >= 0 {
-                    if filtered == nil { filtered = av_frame_alloc() }
-                    if let out = filtered {
-                        while ivtc.pull(into: out) >= 0 {  // decimate holds a 5-frame cycle; push can yield EAGAIN
-                            if out.pointee.pts == Int64.min {
-                                av_frame_unref(out)
-                                continue
-                            }
-                            // Output PTS rides the sink's time_base (decimate
-                            // retimes the link to 4/5 rate), not the stream's.
-                            emit(out, timeBase: ivtc.outputTimeBase)
-                            av_frame_unref(out)
-                        }
-                    }
-                    lock.unlock()
-                    continue
-                }
-                // Filters absent in the linked build or graph failure: fall
-                // through and render unfiltered (judder, but playing).
-            }
             if isInterlaced || deinterlacer.isActive {
                 let buildsBefore = deinterlacer.graphBuilds
                 let ensureStart = DispatchTime.now().uptimeNanoseconds
@@ -1026,7 +988,6 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         deliveryLock.unlock()
         // Deinterlacer temporal references are stale across seeks; drop the graph (lazily rebuilt on next interlaced frame).
         if resetFilterGraph { deinterlacer.teardown() }
-        ivtc.teardown()
         if let bsf = packedBFrameFilter { av_bsf_flush(bsf) }
         stashedPackedB = nil
         deinterlaceTiming.noteDiscontinuity()
@@ -1078,7 +1039,6 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         deliveryHandler = nil
         deliveryLock.unlock()
         deinterlacer.teardown()
-        ivtc.teardown()
         if packedBFrameFilter != nil {
             av_bsf_free(&packedBFrameFilter)
             packedBFrameFilter = nil

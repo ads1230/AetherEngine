@@ -2237,7 +2237,6 @@ extension AetherEngine {
             fieldRate: loadedOptions.deinterlaceFieldRate,
             inverseTelecine: inverseTelecine
         )
-        host.inverseTelecineEnabled = loadedOptions.progressiveInverseTelecine
         host.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
         }
