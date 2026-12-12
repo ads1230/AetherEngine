@@ -35,6 +35,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         let packetCount: Int
         let bytes: Int
         let residentBytes: Int
+        /// The published buffer position: bridges audio timestamp jitter (AE#1202), so it is not a
+        /// cached-seek answer. `prepareSeek` keeps the strict coverage.
         let frontier: Double?
         let generation: UInt64
         let seeking: Bool
@@ -66,6 +68,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     private var producerQoS: qos_class_t = QOS_CLASS_USER_INITIATED
     /// Mirror of `producerQoS` for the consumer's diagnostics, under `condition`.
     private var reportedProducerQoS: qos_class_t = QOS_CLASS_USER_INITIATED
+    /// reDiffusion: the running producer, under `condition`, so a waiting consumer can lend it
+    /// its class. Nil before the producer starts and once it has returned.
+    private var producerThread: pthread_t?
     /// Consumer threads currently parked in `read()`. Producer-visible, under `condition`.
     private var waitingConsumers = 0
     /// True while the producer sits in its park wait, under `condition`. A reader on another thread
@@ -214,7 +219,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         condition.lock(); defer { condition.unlock() }
         applyCacheTimingLocked()
         return Snapshot(packetCount: count, bytes: bytes, residentBytes: residentBytes,
-                        frontier: sourceRepositioning || closed ? nil : frontierLocked(),
+                        frontier: sourceRepositioning || closed ? nil : frontierLocked(bridgesAudioJitter: true),
                         generation: generation, seeking: seeking, sourceEnded: ended,
                         sourceEpoch: sourceEpoch, cacheSeekHits: cacheSeekHits,
                         cacheSeekMisses: cacheSeekMisses)
@@ -489,6 +494,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         var starvationLine: String?
         let deadline = maximumWait.map { Date(timeIntervalSinceNow: max(0, $0)) }
         var waitExpired = false
+        var producerBoost: pthread_override_t?
         while count == 0, !ended, failure == nil, !closed, !seeking,
               token == generation, isCurrent() {
             if waitStart == nil {
@@ -496,6 +502,13 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 waitingConsumers += 1
                 // Wake a parked producer so it can see the waiter at its next retune point.
                 condition.broadcast()
+                // reDiffusion: a producer in the efficiency class only retunes between packets,
+                // so one that is inside a source read stays there while this thread waits on it,
+                // and `NSCondition` donates nothing. The override lends it the latency class for
+                // exactly as long as the wait lasts.
+                if let producerThread {
+                    producerBoost = pthread_override_qos_class_start_np(producerThread, QOS_CLASS_USER_INITIATED, 0)
+                }
             }
             if let deadline {
                 if !condition.wait(until: deadline) {
@@ -513,6 +526,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 - waitStart.uptimeNanoseconds) / 1_000_000_000
             starvationLine = starvationLineLocked()
         }
+        if let producerBoost { pthread_override_qos_class_end_np(producerBoost) }
         if closed { condition.unlock(); throw ReadError.closed }
         // Decide idle while holding the state lock. A readiness change after this point cannot
         // consume a packet: the consumer has not entered a FIFO operation yet.
@@ -555,8 +569,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         var packet: SoftwareStoredPacket
         // The video anchor's record lies after every skipped one, so the store cannot run dry here.
         repeat {
-            guard let data = try fifo.pop() else { throw ReadError.corruptFIFO }
-            packet = try SoftwareStoredPacket.decode(data)
+            guard let popped = try fifo.popRecord(Self.decodeRecord) else { throw ReadError.corruptFIFO }
+            packet = popped
             guard videoSkip > 0 else { break }
             videoSkip -= 1
         } while packet.streamIndex == video.index
@@ -587,6 +601,16 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         return packet
     }
 
+    /// Reads one record lent by the store. With FFmpeg it lands straight in a padded decoder buffer;
+    /// the standalone packet-cache scripts build without FFmpeg and take the plain copy.
+    private static func decodeRecord(_ record: UnsafeRawBufferPointer) throws -> SoftwareStoredPacket {
+        #if canImport(AetherLibavcodec)
+        try SoftwareStoredPacket.decodeForDecoder(record)
+        #else
+        try SoftwareStoredPacket.decode(record)
+        #endif
+    }
+
     /// The audio point a hit at `seconds` restarts from: the latest one at least the decoder lead
     /// before the target, else the earliest one around the target (session start, after a gap).
     private func audioRestartPointLocked(for seconds: Double) -> Keyframe? {
@@ -599,7 +623,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             ?? usable.min { $0.seconds < $1.seconds }
     }
 
-    private func frontierLocked(at seconds: Double? = nil) -> Double? {
+    /// `bridgesAudioJitter` is for the published buffer position only (AE#1202). A cached seek and
+    /// the producer's park keep the strict answer.
+    private func frontierLocked(at seconds: Double? = nil, bridgesAudioJitter: Bool = false) -> Double? {
         guard !cacheTimingInvalid else { return nil }
         let clock = seconds ?? sourceClock
         let videoEnd: Double?
@@ -612,7 +638,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
         let audioEnd = audio.flatMap { stream in
             audioCoverage.frontierSeconds(containing: clock,
-                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator)
+                timeBaseNumerator: stream.numerator, timeBaseDenominator: stream.denominator,
+                bridgesTimestampJitter: bridgesAudioJitter)
         }
         return SoftwarePacketCoverage.combinedFrontier(
             video: videoEnd, audio: audioEnd, requiresAudio: audio != nil)
@@ -680,6 +707,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         // waiting on the first packet it delivers.
         applyProducerQoS(QOS_CLASS_USER_INITIATED, reservoir: nil, waiting: 0)
         defer { try? fifo.close() }
+        condition.lock(); producerThread = pthread_self(); condition.unlock()
+        defer { condition.lock(); producerThread = nil; condition.unlock() }
         while true {
             condition.lock()
             while !closed && !resetPending && (sourceRepositioning || ended || failure != nil || shouldParkLocked()) {
@@ -735,17 +764,17 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
                 return
             }
             failureOrigin = .envelope
-            let data = try packet.encoded()
+            let recordBytes = packet.encodedByteCount
             operations.lock()
             condition.lock()
             let valid = token == sourceEpoch && !closed && !sourceRepositioning
             condition.unlock()
             if valid {
                 do {
-                    let recordReservation = min(byteBudget, data.count)
-                        + min(8, byteBudget - min(byteBudget, data.count))
+                    let recordReservation = min(byteBudget, recordBytes)
+                        + min(8, byteBudget - min(byteBudget, recordBytes))
                     try fifo.trimConsumed(toByteBudget: byteBudget - recordReservation)
-                    let cursor = try fifo.append(data)
+                    let cursor = try fifo.append(encoding: packet)
                     let state = fifo.snapshot
                     if packet.streamIndex == video.index {
                         cacheTiming?.append(packet, cursor: cursor, epoch: token)

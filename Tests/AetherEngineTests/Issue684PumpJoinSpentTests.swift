@@ -155,7 +155,9 @@ final class Issue684PumpJoinSpentTests: XCTestCase {
     private func waitUntil(_ what: String, timeout: TimeInterval = 300, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
-            if Date() >= deadline { return XCTFail("timed out waiting for: \(what)") }
+            // reDiffusion: the module carries its own Date >= (DateComparison.swift), which a
+            // testable import makes ambiguous with Foundation's.
+            if Date().timeIntervalSince(deadline) >= 0 { return XCTFail("timed out waiting for: \(what)") }
             usleep(2_000)
         }
     }
